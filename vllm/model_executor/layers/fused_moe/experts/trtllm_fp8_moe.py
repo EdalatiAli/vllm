@@ -29,16 +29,53 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kMxfp8Dynamic,
     kMxfp8Static,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+
+@triton.jit
+def _pack_topk_for_trtllm_kernel(
+    topk_ids_ptr,
+    topk_weights_ptr,
+    packed_ptr,
+    numel,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    ids = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
+    weights = tl.load(topk_weights_ptr + offs, mask=mask, other=0.0)
+    weight_bits = weights.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32)
+    tl.store(packed_ptr + offs, (ids << 16) | (weight_bits & 0xFFFF), mask=mask)
+
+
+def pack_topk_for_trtllm(
+    topk_ids: torch.Tensor, topk_weights: torch.Tensor
+) -> torch.Tensor:
+    """Pack routing into the TRTLLM-gen int32 format
+    `(expert_id << 16) | bf16(weight).view(int16)`, in a single launch."""
+    assert topk_ids.shape == topk_weights.shape
+    topk_ids = topk_ids.contiguous()
+    topk_weights = topk_weights.contiguous()
+    packed = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
+    numel = packed.numel()
+    if numel > 0:
+        BLOCK = 1024
+        _pack_topk_for_trtllm_kernel[(triton.cdiv(numel, BLOCK),)](
+            topk_ids, topk_weights, packed, numel, BLOCK=BLOCK
+        )
+    return packed
 
 
 def prepare_deepseek_fp8_x_sf(x: torch.Tensor, x_sf: torch.Tensor) -> torch.Tensor:
@@ -100,6 +137,7 @@ class TrtLlmFp8ExpertsBase:
         "gemm1_alpha",
         "gemm1_beta",
         "gemm1_clamp_limit",
+        "_unit_scales",
     )
 
     @staticmethod
@@ -150,6 +188,14 @@ class TrtLlmFp8ExpertsBase:
                 "FlashInfer TRTLLM routing supports at most 2048 experts, "
                 f"but got {num_experts}"
             )
+        if (weight_key, activation_key) == (
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+        ) and moe_config.activation != MoEActivation.SILU:
+            return False, (
+                "the TRTLLM FP8 per-channel kernel only supports SiLU, "
+                f"but got {moe_config.activation}"
+            )
         return True, None
 
     def __init__(
@@ -197,6 +243,15 @@ class TrtLlmFp8ExpertsBase:
             )
         else:
             self.gemm1_clamp_limit = None
+
+        # Per-channel (PTPC) kernels take the weight scales per channel and
+        # the activation scales per token, so the per-expert scalars are 1.
+        if quant_config.per_out_ch_quant:
+            self._unit_scales = torch.ones(
+                self.local_num_experts, dtype=torch.float32, device=device
+            )
+        else:
+            self._unit_scales = None
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -263,9 +318,10 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Supports Fp8 block and MXFP8."""
+        """Supports Fp8 block, Fp8 per-channel/per-token, and MXFP8."""
         SUPPORTED_W_A = [
             (kFp8Static128BlockSym, kFp8Dynamic128Sym),
+            (kFp8StaticChannelSym, kFp8DynamicTokenSym),
             (kMxfp8Static, kMxfp8Dynamic),
         ]
         return (weight_key, activation_key) in SUPPORTED_W_A
@@ -338,6 +394,18 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
             )
         assert a1q_scale is not None
 
+        if self.quant_config.per_out_ch_quant:
+            return self._apply_per_channel(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                global_num_experts,
+                a1q_scale,
+            )
+
         is_mxfp8 = self.quant_config.block_shape == [1, 32]
         if is_mxfp8:
             fp8_quant_type = Fp8QuantizationType.MxFp8
@@ -389,6 +457,67 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
             top_k=topk_ids.size(1),
         )
         assert isinstance(routed_output, UnfinalizedMoEOutput)
+        return routed_output
+
+    def _apply_per_channel(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        global_num_experts: int,
+        a1q_scale: torch.Tensor,
+    ) -> UnfinalizedMoEOutput | None:
+        """FP8 per-channel weights with dynamic per-token activations (PTPC).
+        The kernel requantizes the GEMM1 output per token before GEMM2."""
+        import flashinfer
+
+        assert self._unit_scales is not None
+        top_k = topk_ids.size(1)
+        num_tokens = hidden_states.shape[0]
+        defer = self.moe_config.should_defer_moe_finalize(num_tokens)
+        flashinfer_output = (
+            flashinfer.fused_moe.trtllm_fp8_per_channel_scale_routed_moe(
+                topk_ids=pack_topk_for_trtllm(topk_ids, topk_weights),
+                routing_bias=None,
+                hidden_states=hidden_states,
+                hidden_states_scale=a1q_scale.reshape(num_tokens, 1),
+                gemm1_weights=w1,
+                gemm1_per_channel_weight_scale=self.quant_config.w1_scale,
+                output1_scale_scalar=self._unit_scales,
+                output1_scale_gate_scalar=self._unit_scales,
+                gemm2_weights=w2,
+                gemm2_per_channel_weight_scale=self.quant_config.w2_scale,
+                output2_scale_scalar=self._unit_scales,
+                num_experts=global_num_experts,
+                top_k=top_k,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=self.intermediate_size_per_partition,
+                local_expert_offset=self.ep_rank * self.local_num_experts,
+                local_num_experts=self.local_num_experts,
+                routed_scaling_factor=None,
+                routing_method_type=1,  # not used
+                do_finalize=not defer,
+                tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
+                activation_type=activation_to_flashinfer_int(MoEActivation.SILU),
+            )
+        )
+        if not defer:
+            output.copy_(flashinfer_output)
+            return None
+        routed_output = convert_flashinfer_moe_output(
+            flashinfer_output,
+            do_finalize=False,
+            num_tokens=num_tokens,
+            top_k=top_k,
+        )
+        assert isinstance(routed_output, UnfinalizedMoEOutput)
+        # The kernel only sees bf16 weights from the packed routing; hand the
+        # router's own weights back for the deferred reduction.
+        routed_output.expert_weights = topk_weights
         return routed_output
 
 

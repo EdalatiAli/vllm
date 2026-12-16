@@ -28,7 +28,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     create_fp8_quant_key,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
 )
 from vllm.model_executor.utils import (
     refill_derived,
@@ -538,6 +540,14 @@ def select_fp8_moe_backend(
     if not allow_vllm_cutlass:
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.VLLM_CUTLASS)
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_VLLM_CUTLASS)
+
+    # TRTLLM per-channel (PTPC) is opt-in via --moe-backend flashinfer_trtllm.
+    is_ptpc = (weight_key, activation_key) == (
+        kFp8StaticChannelSym,
+        kFp8DynamicTokenSym,
+    )
+    if is_ptpc and Fp8MoeBackend.FLASHINFER_TRTLLM in AVAILABLE_BACKENDS:
+        AVAILABLE_BACKENDS.remove(Fp8MoeBackend.FLASHINFER_TRTLLM)
 
     # Select kernels in order of backend.
     for backend in AVAILABLE_BACKENDS:

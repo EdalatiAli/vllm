@@ -63,7 +63,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kMxfp8Dynamic,
     kMxfp8Static,
@@ -948,6 +950,150 @@ def test_trtllm_fp8_block_moe_deferred_finalize(
         check_deferred_moe_finalize(
             moe_config,
             lambda: apply(kernel),
+            router_weights=topk_weights,
+        )
+
+
+def test_pack_topk_for_trtllm():
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe import (
+        pack_topk_for_trtllm,
+    )
+
+    topk_ids = torch.randint(0, 512, (37, 8), device="cuda", dtype=torch.int64)
+    topk_weights = torch.rand((37, 8), device="cuda", dtype=torch.float32)
+    expected = (topk_ids.to(torch.int32) << 16) | (
+        topk_weights.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+    )
+    torch.testing.assert_close(
+        pack_topk_for_trtllm(topk_ids, topk_weights), expected, atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize("m", [1, 16, 300])
+@pytest.mark.parametrize("n", [768, 1000])
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="Requires TRTLLM-Gen FP8 MoE (SM100)",
+)
+def test_trtllm_fp8_per_channel_moe(m: int, n: int, workspace_init):
+    """TRTLLM-Gen FP8 per-channel weights / per-token activations (PTPC)
+    matches the Triton PTPC kernel on the same quantized weights, including
+    when the intermediate size is padded, and supports deferred finalize."""
+    e, topk, k = 32, 8, 2048
+    set_random_seed(7)
+    with set_current_vllm_config(vllm_config):
+        (_, w1, w1_scale, _), (_, w2, w2_scale, _) = make_test_weights(
+            e, n, k, quant_dtype=torch.float8_e4m3fn, per_out_ch_quant=True
+        )
+        triton_quant_config = fp8_w8a8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+        )
+        layer_moe_config = SimpleNamespace(
+            is_act_and_mul=True, intermediate_size_per_partition=n
+        )
+        fi_w1, fi_w2, fi_w1_scale, fi_w2_scale = convert_to_fp8_moe_kernel_format(
+            TrtLlmFp8ExpertsModular,
+            SimpleNamespace(moe_config=layer_moe_config, activation=MoEActivation.SILU),
+            w1.clone(),
+            w2.clone(),
+            w1_scale.clone(),
+            w2_scale.clone(),
+            w13_input_scale=None,
+            w2_input_scale=None,
+        )
+        padded_n = layer_moe_config.intermediate_size_per_partition
+        assert padded_n == round_up(n, 128)
+        assert fi_w1_scale.shape == (e, 2 * padded_n)
+        assert fi_w2_scale.shape == (e, k)
+        quant_config = make_fp8_moe_quant_config(
+            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            fi_w1_scale,
+            fi_w2_scale,
+            a1_scale=None,
+            a2_scale=None,
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+        )
+        # One rank of a TP group, which deferral needs.
+        moe_config = FusedMoEConfig(
+            num_experts=e,
+            experts_per_token=topk,
+            hidden_dim=k,
+            intermediate_size=2 * padded_n,
+            num_local_experts=e,
+            num_logical_experts=e,
+            activation=MoEActivation.SILU,
+            device="cuda",
+            moe_parallel_config=replace(
+                FusedMoEParallelConfig.make_no_parallel(), tp_size=2
+            ),
+            in_dtype=torch.bfloat16,
+            routing_method=RoutingMethodType.Custom,
+            max_num_tokens=next_power_of_2(m),
+        )
+        assert TrtLlmFp8ExpertsModular.is_supported_config(
+            TrtLlmFp8ExpertsModular,
+            moe_config,
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+            mk.FusedMoEActivationFormat.Standard,
+        )[0]
+        assert not TrtLlmFp8ExpertsMonolithic._supports_quant_scheme(
+            kFp8StaticChannelSym, kFp8DynamicTokenSym
+        )
+        kernel = mk.FusedMoEKernel(
+            maybe_make_prepare_finalize(
+                moe=moe_config,
+                quant_config=quant_config,
+                allow_new_interface=True,
+            ),
+            TrtLlmFp8ExpertsModular(moe_config=moe_config, quant_config=quant_config),
+        )
+
+        a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / 10
+        score = torch.randn((m, e), device="cuda", dtype=torch.bfloat16)
+        topk_weights, topk_ids, _ = fused_topk(a, score, topk, renormalize=False)
+        # The packed routing carries bf16 weights, so only bf16-exact router
+        # weights make the in-kernel and deferred finalize bit-identical.
+        topk_weights = topk_weights.to(torch.bfloat16).float()
+
+        def apply() -> torch.Tensor:
+            return kernel.apply(
+                hidden_states=a,
+                w1=fi_w1,
+                w2=fi_w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=MoEActivation.SILU,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+
+        reference = fused_experts(
+            a,
+            w1,
+            w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+            quant_config=triton_quant_config,
+        )
+        output = apply()
+        rel_diff = (output.float() - reference.float()).abs().mean() / (
+            reference.float().abs().mean()
+        )
+        assert rel_diff < 0.04, rel_diff
+
+        check_deferred_moe_finalize(
+            moe_config,
+            apply,
             router_weights=topk_weights,
         )
 

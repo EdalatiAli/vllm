@@ -112,6 +112,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kInt4Static,
     kInt8Dynamic32Sym,
@@ -857,6 +858,64 @@ def test_strict_quant_scheme_skips_activation_fallbacks(monkeypatch, strict, exp
         activation_key=kNvfp4Dynamic,
     )
     assert (backend, experts_cls) == (expected, kernels[expected])
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "weight_key", "activation_key", "expected"),
+    [
+        (
+            "auto",
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+            Fp8MoeBackend.VLLM_CUTLASS,
+        ),
+        (
+            "flashinfer_trtllm",
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+            Fp8MoeBackend.FLASHINFER_TRTLLM,
+        ),
+        (
+            "auto",
+            kFp8Static128BlockSym,
+            kFp8Dynamic128Sym,
+            Fp8MoeBackend.FLASHINFER_TRTLLM,
+        ),
+    ],
+    ids=["ptpc-auto", "ptpc-explicit", "block-auto"],
+)
+def test_fp8_trtllm_ptpc_is_opt_in(
+    monkeypatch, default_vllm_config, moe_backend, weight_key, activation_key, expected
+):
+    """FlashInfer TRTLLM serves PTPC FP8 MoE only when requested explicitly;
+    auto selection skips it for PTPC but still prefers it for block FP8."""
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.oracle.fp8._get_priority_backends",
+        lambda *_: [
+            Fp8MoeBackend.FLASHINFER_TRTLLM,
+            Fp8MoeBackend.VLLM_CUTLASS,
+            Fp8MoeBackend.TRITON,
+        ],
+    )
+    oracle = Fp8MoEKernelOracle(make_dummy_moe_config())
+    for backend in (
+        Fp8MoeBackend.FLASHINFER_TRTLLM,
+        Fp8MoeBackend.VLLM_CUTLASS,
+        Fp8MoeBackend.TRITON,
+    ):
+        for kernel_class in oracle.backend_to_kernel_cls(backend):
+            monkeypatch.setattr(
+                kernel_class,
+                "is_supported_config",
+                staticmethod(lambda *_: (True, None)),
+            )
+    config = make_dummy_moe_config()
+    config.moe_backend = moe_backend
+
+    backend, _ = select_fp8_moe_backend(
+        config, weight_key, activation_key, allow_vllm_cutlass=True
+    )
+    assert backend is expected
 
 
 @pytest.mark.parametrize("strict", [False, True])

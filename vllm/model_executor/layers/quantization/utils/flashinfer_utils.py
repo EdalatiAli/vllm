@@ -416,6 +416,21 @@ def align_moe_weights_for_fi(
     return padded_w13, padded_w2, padded_intermediate
 
 
+def _pad_w13_channel_scale(
+    w13_scale: torch.Tensor,
+    intermediate: int,
+    padded_intermediate: int,
+    is_act_and_mul: bool,
+) -> torch.Tensor:
+    """Pad per-channel W13 scales to match `align_moe_weights_for_fi`."""
+    num_experts = w13_scale.shape[0]
+    num_shards = 2 if is_act_and_mul else 1
+    scale = w13_scale.reshape(num_experts, num_shards, intermediate)
+    padded = scale.new_ones((num_experts, num_shards, padded_intermediate))
+    padded[:, :, :intermediate] = scale
+    return padded.reshape(num_experts, num_shards * padded_intermediate, 1)
+
+
 def align_mxfp8_moe_weights_for_fi_trtllm(
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -581,6 +596,48 @@ def _shuffle_mxfp8_moe_weights(
     )
 
 
+def _shuffle_fp8_per_channel_moe_weights(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    is_gated: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Preprocess per-channel FP8 weights for the FlashInfer TRT-LLM kernel.
+
+    Expects W31 ([up; gate]) layout. The per-channel scales are
+    gathered with the same row permutation as their weights (gate/up
+    interleave, then `shuffle_matrix_a`) and returned as fp32 [E, rows].
+    """
+    from flashinfer.fused_moe.core import (
+        get_reorder_rows_for_gated_act_gemm_row_indices,
+    )
+    from flashinfer.utils import get_shuffle_matrix_a_row_indices
+
+    epilogue_tile_m = 128
+
+    w13_u = w13.view(torch.uint8)
+    w2_u = w2.view(torch.uint8)
+    w13_scale = w13_scale.reshape(w13.shape[0], w13.shape[1]).float()
+    w2_scale = w2_scale.reshape(w2.shape[0], w2.shape[1]).float()
+
+    if is_gated:
+        gate_idx = get_reorder_rows_for_gated_act_gemm_row_indices(w13_u[0]).to(
+            w13.device
+        )
+        w13_u = w13_u[:, gate_idx]
+        w13_scale = w13_scale[:, gate_idx]
+
+    def shuffle(t: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # Row permutation depends only on (M, epilogue_tile_m).
+        idx = get_shuffle_matrix_a_row_indices(t[0], epilogue_tile_m).to(t.device)
+        return t[:, idx].view(torch.float8_e4m3fn), s[:, idx].contiguous()
+
+    w13, w13_scale = shuffle(w13_u, w13_scale)
+    w2, w2_scale = shuffle(w2_u, w2_scale)
+    return w13, w2, w13_scale, w2_scale
+
+
 def prepare_fp8_moe_layer_for_fi(
     layer: torch.nn.Module,
     w13: torch.Tensor,
@@ -644,6 +701,34 @@ def prepare_fp8_moe_layer_for_fi(
             w13, w2, w13_scale, w2_scale, is_gated
         )
         return w13, w2, w13_scale, w2_scale
+
+    # Per-channel weights (PTPC) TRT-LLM: W31 swap + reorder + shuffle of the
+    # weights together with their per-output-channel scales.
+    is_per_channel = (
+        not block_quant and w13_scale.numel() == w13.shape[0] * w13.shape[1]
+    )
+    if is_per_channel and is_trtllm:
+        intermediate = w2.shape[-1]
+        w13, w2, new_intermediate = align_moe_weights_for_fi(
+            w13,
+            w2,
+            layer.moe_config.is_act_and_mul,
+            min_alignment=128,
+        )
+        if new_intermediate != intermediate:
+            w13_scale = _pad_w13_channel_scale(
+                w13_scale,
+                intermediate,
+                new_intermediate,
+                layer.moe_config.is_act_and_mul,
+            )
+        layer.moe_config.intermediate_size_per_partition = new_intermediate
+        if layer.moe_config.is_act_and_mul:
+            w13 = swap_w13_to_w31(w13)
+            w13_scale = swap_w13_to_w31(w13_scale.reshape(*w13.shape[:2], 1))
+        return _shuffle_fp8_per_channel_moe_weights(
+            w13, w2, w13_scale, w2_scale, is_gated
+        )
 
     # Some FI MoE kernels require internal alignment of 16
     # for the gate-up proj. Pad the weights to respect this.
